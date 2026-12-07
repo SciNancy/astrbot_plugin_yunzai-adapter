@@ -1,23 +1,29 @@
 import asyncio
 import base64
 import json
-from dataclasses import asdict
+import random
+import re
 from pathlib import Path
+
+import websockets.client
+from websockets.exceptions import ConnectionClosedError
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.message.components import (
-    At, Image, Plain, Reply, File, Record, Video, Node, Nodes,
+    At,
+    File,
+    Image,
+    Plain,
+    Reply,
 )
 from astrbot.core.platform.astr_message_event import MessageSesion
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.event_message_type import EventMessageType
-import websockets.client
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from .models import Message as YzMessage
-from .models import MessageReceive, MessageSend
+from .models import MessageReceive
 
 
 @register(
@@ -29,6 +35,11 @@ from .models import MessageReceive, MessageSend
 class YunzaiAdapter(Star):
     """Yunzai 适配器主类"""
 
+    # QQ 官方机器人会把 @机器人 渲染成文本形式的 <@openid> 残留在消息开头
+    _LEADING_MENTION_RE = re.compile(r"^\s*(?:<@!?[^>]+>\s*)+")
+    # AstrBot 的 qq_official 适配器会在消息链最前面插入一个占位 At
+    _QQ_OFFICIAL_PLACEHOLDER_AT = "qq_official"
+
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         # 兼容旧版 AstrBot 插件 API（部分版本只传 context）
@@ -36,13 +47,16 @@ class YunzaiAdapter(Star):
         # 如果 config 仍未获取到，尝试从配置文件直接读取
         if not self.config:
             try:
-                cfg_path = Path("/AstrBot/data/config/astrbot_plugin_yunzai_adapter_config.json")
+                cfg_path = Path(
+                    "/AstrBot/data/config/astrbot_plugin_yunzai_adapter_config.json"
+                )
                 if cfg_path.exists():
-                    with open(cfg_path, "r", encoding="utf-8") as f:
+                    with open(cfg_path, encoding="utf-8") as f:
                         self.config = json.load(f)
             except Exception:
                 pass
         self.is_connect = False
+
         # 安全读取配置，兼容 config 为 dict（文件读取）或对象（API传递）的情况
         def _get(key: str, default):
             if isinstance(self.config, dict):
@@ -53,22 +67,70 @@ class YunzaiAdapter(Star):
         self.ws_port = _get("WS_PORT", 8766)
         prefixes = _get("YUNZAI_ONLY_PREFIXES", [])
         self.yunzai_only_prefixes = [
-            prefix for prefix in (prefixes or [])
-            if isinstance(prefix, str) and prefix
+            prefix for prefix in (prefixes or []) if isinstance(prefix, str) and prefix
         ]
-        self.yunzai_root = (_get("YUNZAI_ROOT", "/AstrBot/yunzai") or "/AstrBot/yunzai")
+        self.yunzai_root = _get("YUNZAI_ROOT", "/AstrBot/yunzai") or "/AstrBot/yunzai"
         self.ws = None
         self.recv_task = None
+        self.reconnect_task = None
         # 保存等待 Yunzai 回复的原始事件对象（QQ 等持久会话平台异步回复用）
         self.pending_events: dict[str, AstrMessageEvent] = {}
+        # 与 pending_events 同键，记录平台实例 id，供 fallback 发送时构造正确的 session
+        self.pending_platform_ids: dict[str, str] = {}
+        # 最近一次收到消息的平台实例 id，供无 msg_id 的主动推送兜底
+        self.last_platform_id: str | None = None
         # WebChat 等平台需要同步等待回复，用 Future 跨协程传递结果
         self.pending_futures: dict[str, asyncio.Future] = {}
+
+    async def initialize(self) -> None:
+        """插件加载后立即连接 Yunzai，无需等待第一条消息"""
+        # 预解析平台实例 id，供 Yunzai 定时任务的主动推送兜底（此时可能还没有收到过消息）
+        try:
+            for inst in getattr(self.context.platform_manager, "platform_insts", []):
+                meta = inst.meta()
+                if meta.name == "qq_official":
+                    self.last_platform_id = meta.id
+                    break
+        except Exception as e:
+            logger.debug(f"[YunzaiAdapter] 预解析平台实例 id 失败: {e}")
+        await self.connect()
+        self.reconnect_task = asyncio.create_task(self._reconnect_loop())
+
+    async def terminate(self) -> None:
+        """插件卸载/重载时断开连接，避免残留协程"""
+        self.is_connect = False
+        if self.reconnect_task and not self.reconnect_task.done():
+            self.reconnect_task.cancel()
+        if self.recv_task and not self.recv_task.done():
+            self.recv_task.cancel()
+        if self.ws and not self.ws.closed:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+
+    async def _reconnect_loop(self):
+        """后台保活：Yunzai 重启后自动重连，保证定时任务的主动推送可用"""
+        while True:
+            await asyncio.sleep(30)
+            try:
+                if not self.is_connect or not self.ws or self.ws.closed:
+                    self.is_connect = False
+                    await self.connect()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"[YunzaiAdapter] 重连失败: {e}")
+
+    def _strip_leading_mentions(self, text: str) -> str:
+        """去掉 QQ 官方机器人消息开头残留的 <@openid> @机器人标记"""
+        return self._LEADING_MENTION_RE.sub("", text or "").lstrip()
 
     def _is_yunzai_only_message(self, event: AstrMessageEvent) -> bool:
         """检查消息是否只应由 Yunzai 处理"""
         if not self.yunzai_only_prefixes:
             return False
-        raw_text = event.message_str.lstrip()
+        raw_text = self._strip_leading_mentions(event.message_str)
         if not raw_text:
             return False
         return any(raw_text.startswith(prefix) for prefix in self.yunzai_only_prefixes)
@@ -76,6 +138,7 @@ class YunzaiAdapter(Star):
     def _safe_pop_pending(self, key: str):
         """安全地从 pending_events 中移除指定 key，用于延迟清理"""
         self.pending_events.pop(key, None)
+        self.pending_platform_ids.pop(key, None)
 
     async def connect(self):
         """建立与 Yunzai 的 WebSocket 连接"""
@@ -106,6 +169,8 @@ class YunzaiAdapter(Star):
     @filter.event_message_type(EventMessageType.ALL)
     async def on_all_message(self, event: AstrMessageEvent):
         """监听所有消息并转发给 Yunzai"""
+        # 记录平台实例 id，供 Yunzai 定时任务的主动推送兜底
+        self.last_platform_id = event.get_platform_id()
         await self._ensure_connected()
 
         if not self.is_connect or not self.ws:
@@ -115,7 +180,9 @@ class YunzaiAdapter(Star):
         # 只转发以配置前缀开头的消息给 Yunzai，其他消息直接跳过
         # 避免所有消息都涌向 Yunzai 导致重复回复和无关指令被处理
         if not self._is_yunzai_only_message(event):
-            logger.debug(f"[YunzaiAdapter] 消息未命中前缀，跳过转发: {event.message_str[:30]}")
+            logger.debug(
+                f"[YunzaiAdapter] 消息未命中前缀，跳过转发: {event.message_str[:30]}"
+            )
             return
 
         # 转换消息链为 Yunzai 格式
@@ -149,7 +216,8 @@ class YunzaiAdapter(Star):
             group_id=group_id,
             sender=sender,
             message=yunzai_messages,
-            msg_id=event.get_session_id() or f"{user_id}_{int(asyncio.get_event_loop().time() * 1000)}",
+            msg_id=event.get_session_id()
+            or f"{user_id}_{int(asyncio.get_event_loop().time() * 1000)}",
         )
 
         try:
@@ -191,10 +259,12 @@ class YunzaiAdapter(Star):
             # QQ 等持久会话平台：保存事件，异步等待回复
             # msg_id 加前缀避免与 user_id / group_id 的数值冲突（群号可能和 session_id 相同）
             msg_key = f"msg:{payload.msg_id}"
-            self.pending_events[msg_key] = event
-            self.pending_events[user_id] = event
-            if is_group and group_id:
-                self.pending_events[group_id] = event
+            platform_id = event.get_platform_id()
+            for key in (msg_key, user_id, group_id):
+                if not key:
+                    continue
+                self.pending_events[key] = event
+                self.pending_platform_ids[key] = platform_id
             logger.debug(
                 f"[YunzaiAdapter] pending_events 已保存: msg_key={msg_key}, "
                 f"user_id={user_id}, group_id={group_id}, keys={list(self.pending_events.keys())}"
@@ -263,7 +333,9 @@ class YunzaiAdapter(Star):
         future = self.pending_futures.pop(msg_id, None) if msg_id else None
         if future and not future.done():
             future.set_result(astrbot_chain)
-            logger.info(f"[YunzaiAdapter] 回复已写入 Future（WebChat 同步等待）: {len(astrbot_msgs)} 条消息")
+            logger.info(
+                f"[YunzaiAdapter] 回复已写入 Future（WebChat 同步等待）: {len(astrbot_msgs)} 条消息"
+            )
             return
 
         # 2) QQ 等持久会话平台：通过保存的 event 异步发送
@@ -276,6 +348,7 @@ class YunzaiAdapter(Star):
             matched_key = msg_key
         elif target_id in self.pending_events:
             event = self.pending_events.pop(target_id)
+            self.pending_platform_ids.pop(target_id, None)
             matched_key = f"target_id={target_id}"
 
         if event:
@@ -289,36 +362,94 @@ class YunzaiAdapter(Star):
                 logger.error(f"[YunzaiAdapter] event.send() 失败: {e}")
             # 清理 target_id / user_id / group_id 索引，但绝不触碰 msg_key
             self.pending_events.pop(target_id, None)
+            self.pending_platform_ids.pop(target_id, None)
             user_id = data.get("user_id")
             if user_id:
                 self.pending_events.pop(user_id, None)
+                self.pending_platform_ids.pop(user_id, None)
             # msg_key 延迟 60 秒清理，给 Yunzai 的多条回复留时间窗口
             if msg_key and msg_key in self.pending_events:
                 asyncio.get_event_loop().call_later(60, self._safe_pop_pending, msg_key)
             return
 
-        # 3) Fallback: 通过 MessageSesion 发送（适用于其他持久会话平台）
+        # 3) Fallback: 定时任务等无被动 msg_id 的主动推送
+        #    QQ 官方群聊的被动回复窗口只有 5 分钟，超时后平台会拒绝；
+        #    这里先尝试官方群「主动消息」接口（需机器人有主动消息权限），失败再走 send_message。
+        if target_type == "group" and await self._try_proactive_qq_official_group(
+            target_id, astrbot_chain
+        ):
+            return
+
         msg_type_enum = (
             MessageType.GROUP_MESSAGE
             if target_type == "group"
             else MessageType.FRIEND_MESSAGE
         )
-        session = MessageSesion(bot_self_id, msg_type_enum, target_id)
+        # MessageSesion 的第一个字段实际是平台实例 id（如 default_1905631729），
+        # 而不是平台类型名（qq_official）。优先使用记录下来的平台实例 id。
+        platform_id = (
+            (self.pending_platform_ids.get(msg_key) if msg_key else None)
+            or self.pending_platform_ids.get(target_id)
+            or self.last_platform_id
+            or bot_self_id
+        )
+        session = MessageSesion(platform_id, msg_type_enum, target_id)
         logger.warning(
             f"[YunzaiAdapter] 未找到匹配的 event，通过 send_message fallback 发送: "
-            f"{len(astrbot_msgs)} 条消息, target_id={target_id}, msg_id={msg_id}"
+            f"{len(astrbot_msgs)} 条消息, platform_id={platform_id}, "
+            f"target_id={target_id}, msg_id={msg_id}"
         )
         await self.context.send_message(session, astrbot_chain)
+
+    async def _try_proactive_qq_official_group(
+        self, group_openid: str, chain: MessageChain
+    ) -> bool:
+        """尝试用 QQ 官方群「主动消息」接口推送（定时任务等无 msg_id 场景）。
+
+        需要机器人在 QQ 开放平台拥有主动消息权限，否则接口会报错并返回 False，
+        调用方会回退到 context.send_message（仅在被动回复窗口内有效）。
+        """
+        text = "".join(c.text for c in chain.chain if isinstance(c, Plain))
+        if not text:
+            return False
+        for inst in getattr(self.context.platform_manager, "platform_insts", []):
+            if inst.meta().name != "qq_official":
+                continue
+            try:
+                from botpy.types.message import MarkdownPayload
+
+                client = inst.get_client()
+                await client.api.post_group_message(
+                    group_openid=group_openid,
+                    msg_type=2,
+                    markdown=MarkdownPayload(content=text),
+                    msg_seq=random.randint(1, 10000),
+                )
+                logger.info(
+                    f"[YunzaiAdapter] QQ官方群主动推送成功: group={group_openid}"
+                )
+                return True
+            except Exception as e:
+                logger.warning(
+                    f"[YunzaiAdapter] QQ官方群主动推送失败，回退 send_message: {e}"
+                )
+                return False
+        return False
 
     async def _convert_to_yunzai_msgs(self, event: AstrMessageEvent) -> list:
         """AstrBot 消息链 → Yunzai 消息格式"""
         result = []
         messages = event.get_messages()
+        # QQ 官方机器人需要额外清理 @机器人 残留，其他平台保持原样
+        is_qq_official = event.get_platform_name() == "qq_official"
 
         for msg in messages:
             if isinstance(msg, Plain):
-                if msg.text:
-                    result.append(YzMessage(type="text", data=msg.text))
+                text = msg.text
+                if is_qq_official:
+                    text = self._strip_leading_mentions(text)
+                if text:
+                    result.append(YzMessage(type="text", data=text))
 
             elif isinstance(msg, Image):
                 img = await self._convert_image_to_yunzai(msg)
@@ -326,6 +457,9 @@ class YunzaiAdapter(Star):
                     result.append(img)
 
             elif isinstance(msg, At):
+                # 跳过 QQ 官方适配器插入的占位 At（并非真实 @ 某人）
+                if str(msg.qq) == self._QQ_OFFICIAL_PLACEHOLDER_AT:
+                    continue
                 result.append(YzMessage(type="at", data=str(msg.qq)))
 
             elif isinstance(msg, Reply):
@@ -436,7 +570,9 @@ class YunzaiAdapter(Star):
 
                 if path.exists():
                     return Image.fromFileSystem(str(path.resolve()))
-                logger.warning(f"[YunzaiAdapter] 无法识别的图片数据: {img_data[:50]}...")
+                logger.warning(
+                    f"[YunzaiAdapter] 无法识别的图片数据: {img_data[:50]}..."
+                )
                 return None
         except Exception as e:
             logger.error(f"[YunzaiAdapter] 图片转换失败: {e}")
